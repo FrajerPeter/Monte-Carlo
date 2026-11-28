@@ -66,7 +66,7 @@ Modely simulujú spoločné výnosy aktív a používajú regularizovanú korela
 4. **GARCH(1,1) s Student-t šokmi** – podmienená volatilita reaguje na nedávne šoky; parametre sa vyberajú z malej obmedzenej mriežky.
 5. **Prepínanie režimov** – pokojný a stresový režim sa odhaduje z 20-dňovej volatility a historickej prechodovej matice.
 
-Denné logaritmické výnosy sa pri odhade priemeru (driftu) orežú na 1. a 99. percentile, aby jednotlivé extrémy neovládli odhad očakávaného výnosu. Odhad drifta sa zmenšuje k bezrizikovej sadzbe. Volatilita a korelácia sa počítajú z pôvodných, neorezaných výnosov, aby sa zachovali historické chvosty; Student-t a GARCH-t modely takisto pracujú s neorezanými výnosmi. Prepínač neistoty pridá každej simulovanej ceste vlastný náhodný posun drifta podľa odhadovanej štandardnej chyby. Je to približná citlivostná metóda, nie úplný Bayesov model. Zahraničné ceny sa prevádzajú dennými historickými Yahoo FX kurzami; budúce FX pohyby zostávajú neisté.
+Drift je obyčajný priemer denných logaritmických výnosov zmenšený k bezrizikovej sadzbe. Výnosy sa neorezávajú: orezanie oboch chvostov záporne zošikmeného radu odstráni viac poklesov než rastov a nadhodnotí drift, čím zvýhodní akcie náchylné na prepady. Volatilita, vrátane volatility jednotlivých režimov v modeli prepínania režimov, sa počíta z neorezaných výnosov, aby sa zachovali historické chvosty. Korelácia medzi aktívami sa odhaduje z neprekrývajúcich sa 5-dňových súčtov logaritmických výnosov. Trhy v rôznych časových pásmach (Európa zatvára asi 6 hodín pred USA) reagujú na tú istú správu v rôzne dni, čo denné korelácie stláča k nule a pri zmiešaných portfóliách by podhodnotilo riziko. Týždenné súčty zachytia aj oneskorené reakcie v tom istom pozorovaní. Pri histórii kratšej ako 300 dní sa použije denný odhad. Prepínač neistoty pridá každej simulovanej ceste vlastný náhodný posun drifta podľa odhadovanej štandardnej chyby. Je to približná citlivostná metóda, nie úplný Bayesov model. Zahraničné ceny sa prevádzajú dennými historickými Yahoo FX kurzami; budúce FX pohyby zostávajú neisté.
 
 Fan chart zobrazuje až 1 000 sivých ukážkových ciest, 10., 50. a 90. percentil a počiatočnú cenu. Percentily sa počítajú zo všetkých simulácií. Pásmo predstavuje scenáre, nie garantované cenové hranice.
 
@@ -75,7 +75,9 @@ Fan chart zobrazuje až 1 000 sivých ukážkových ciest, 10., 50. a 90. percen
 - Priemerný a mediánový výnos po zadaných transakčných a priebežných nákladoch.
 - **VaR 95 %:** strata na 5. percentile konečných výnosov. **CVaR 95 %:** priemerná strata v najhorších 5 % scenárov.
 - Pravdepodobnosť zisku a párová pravdepodobnosť prekonať benchmark v spoločných simuláciách.
-- Sharpe Ratio a pravdepodobnosť, že maximálny pokles počas celej simulovanej cesty prekročí používateľský limit.
+- Sharpe Ratio počítaný z geometricky anualizovaného priemerného výnosu (delenie zloženého viacročného výnosu počtom rokov by ho nadhodnotilo).
+- Pravdepodobnosť, že maximálny pokles od priebežného maxima prekročí používateľský limit, a pravdepodobnosť, že hodnota po nákladoch aspoň raz klesne o limit **pod nákupnú cenu**. Druhá metrika zodpovedá spusteniu stop-loss príkazu nastaveného od nákupu a nikdy nie je vyššia ako prvá.
+- Historický drift so štandardnou chybou. Ak je drift menší než približne dve štandardné chyby, nie je štatisticky odlíšiteľný od nuly a aplikácia ticker označí: pravdepodobnosť zisku a prekonania benchmarku potom odráža najmä historickú náhodu. Rizikové metriky sú spoľahlivejšie než výnosové.
 - Štyri portfóliové stratégie: rovnomerné váhy, približné maximum historického Sharpe, minimum historickej volatility a minimum historického CVaR. Váhy sa hľadajú medzi 50 000 náhodnými prípustnými long-only kandidátmi; nejde o garantované globálne optimum.
 - Walk-forward porovnanie každého modelu používa tri roky tréningových dát (756 obchodných dní), 63 obchodných dní prognózy a 21-dňový posun. Pri každom odhade tréningové okno končí pred testovacím obdobím. Spätný test používa 2 000 simulácií na odhad a zobrazuje pokrytie 10.–90. percentilu, presnosť smeru, chybu mediánu a šírku pásma. Okná sa prekrývajú a porovnanie zahŕňa aj nulovú prognózu.
 - Citlivosť konečných výnosov na drift, volatilitu a dodatočné náklady, ako aj citlivosť portfóliovej volatility na korelačné predpoklady. Tieto tabuľky sú aproximácie, nie nové plné Monte Carlo behy.
@@ -88,7 +90,7 @@ Fan chart zobrazuje až 1 000 sivých ukážkových ciest, 10., 50. a 90. percen
 
 Model nákladov zahŕňa jednorazovú províziu pri nákupe aj predaji, používateľský odhad spreadu a sklzu za obchod, ročný priebežný poplatok (TER), nákladový proxy pre zadaný ročný obrat pri rebalansovaní a zjednodušenú daň z kladného konečného kapitálového zisku. Ročný obrat je proxy: aplikácia neprehráva skutočné rebalansovacie obchody po jednotlivých cestách. Daň je plochá používateľská aproximácia, nie výpočet individuálnej daňovej povinnosti. Spread a sklz sú používateľský odhad a likvidita sa neoveruje živými objemami.
 
-Yahoo Finance je zdroj dát aplikácie, nie garantovaný produkčný feed; dostupnosť a kvalita údajov sa môžu meniť. Päť rokov dát nemusí zachytiť všetky trhové režimy. Pri 63-dňovom horizonte historického stresového testu pozorovaný stresový blok tvorí celý horizont. Walk-forward testovacie okná sa prekrývajú, preto nie sú nezávislé. Katalóg dnešných aktívnych spoločností neodstraňuje survivorship bias. Heuristický verdikt a simulácie nie sú investičným odporúčaním ani zárukou budúcich výnosov.
+Yahoo Finance je zdroj dát aplikácie, nie garantovaný produkčný feed; dostupnosť a kvalita údajov sa môžu meniť. Päť rokov dát nemusí zachytiť všetky trhové režimy. Pri 63-dňovom horizonte historického stresového testu pozorovaný stresový blok tvorí celý horizont. Walk-forward testovacie okná sa prekrývajú, preto nie sú nezávislé. Dni, keď je niektorá zo zvolených búrz zatvorená, sa vynechajú. Pri kombinácii búrz sa preto výnos cez taký sviatok počíta ako jeden obchodný deň, čo mierne nadhodnotí anualizovaný drift a volatilitu, približne o 2 % pri spojení európskych a amerických titulov (asi 247 spoločných obchodných dní ročne namiesto 252). Katalóg dnešných aktívnych spoločností neodstraňuje survivorship bias. Heuristický verdikt a simulácie nie sú investičným odporúčaním ani zárukou budúcich výnosov.
 
 ## Testy
 
@@ -104,7 +106,7 @@ Spustenie testov v Linuxe alebo macOS po aktivácii virtuálneho prostredia:
 python -m unittest discover -s tests -v
 ```
 
-Testy pomocných funkcií používajú syntetické dáta alebo lokálny katalóg a nesťahujú Yahoo Finance. Zahŕňajú vyhľadanie Visa podľa názvu/tickeru aj ručné zadanie `Visa (V)`.
+Testy pomocných funkcií používajú syntetické dáta alebo lokálny katalóg a nesťahujú Yahoo Finance. `tests/test_app_models.py` overuje simulačné modely v `app.py` na známych výsledkoch: nevychýlený drift, stresovú volatilitu prepínania režimov, týždennú koreláciu pri oneskorených reakciách trhov, geometrickú anualizáciu a stop-loss metriku od nákupnej ceny. Zahŕňajú vyhľadanie Visa podľa názvu/tickeru aj ručné zadanie `Visa (V)`.
 
 ## Codex agenti
 
