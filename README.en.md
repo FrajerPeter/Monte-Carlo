@@ -66,7 +66,7 @@ The models simulate joint asset returns and use a regularized correlation matrix
 4. **GARCH(1,1) with Student-t shocks** — conditional volatility responds to recent shocks; parameters are selected from a small constrained grid.
 5. **Regime switching** — calm and stress regimes are estimated from 20-day volatility and a historical transition matrix.
 
-Daily log returns are winsorized at the 1st and 99th percentiles when estimating the mean (drift), so individual extremes do not dominate the expected-return estimate. The drift estimate is shrunk toward the risk-free rate. Volatility and correlation use the original, untrimmed returns to preserve historical tails; the Student-t and GARCH-t models also use untrimmed returns. The uncertainty setting adds a path-specific random drift shift based on the estimated standard error. This is an approximate sensitivity method, not a full Bayesian model. Foreign prices are converted using daily historical Yahoo FX rates; future FX movements remain uncertain.
+The drift is the plain mean of daily log returns, shrunk toward the risk-free rate. Returns are not winsorized: clipping both tails of a negatively skewed series removes more downside than upside and biases the drift upward, which flatters crash-prone stocks. Volatility, including the per-regime volatility of the regime-switching model, uses untrimmed returns so historical tails are preserved. Cross-asset correlation is estimated from non-overlapping 5-day sums of log returns. Markets in different time zones (Europe closes about 6 hours before the US) react to the same news on different days, which biases daily correlations toward zero and would understate the risk of mixed portfolios. Weekly sums let those lagged reactions land in the same observation. With fewer than 300 days of history, the daily estimate is used. The uncertainty setting adds a path-specific random drift shift based on the estimated standard error. This is an approximate sensitivity method, not a full Bayesian model. Foreign prices are converted using daily historical Yahoo FX rates; future FX movements remain uncertain.
 
 The fan chart displays up to 1,000 gray sample paths, the 10th, 50th, and 90th percentiles, and the initial price. Percentiles are calculated from all simulations. The band shows scenarios, not guaranteed price boundaries.
 
@@ -75,7 +75,9 @@ The fan chart displays up to 1,000 gray sample paths, the 10th, 50th, and 90th p
 - Mean and median returns after configured transaction and ongoing costs.
 - **VaR 95%:** loss at the 5th percentile of terminal returns. **CVaR 95%:** average loss in the worst 5% of scenarios.
 - Probability of profit and paired probability of outperforming the benchmark in joint simulations.
-- Sharpe Ratio and the probability that the maximum drawdown over the full simulated path exceeds the user-defined limit.
+- Sharpe Ratio, computed from the geometrically annualized mean return (dividing a compounded multi-year return by the number of years would overstate it).
+- The probability that the maximum peak-to-trough drawdown exceeds the user-defined limit, and the probability that the value after costs ever falls that far **below the purchase price**. The second is the trigger condition of a stop-loss set from the entry price, and it is never higher than the first.
+- The historical drift with its standard error. If the drift is smaller than about two standard errors, it is not statistically distinguishable from zero, and the app flags the ticker: probability of profit and of beating the benchmark then mostly reflect historical chance. Risk metrics are more reliable than return metrics.
 - Four portfolio strategies: equal weights, approximate maximum historical Sharpe, minimum historical volatility, and minimum historical CVaR. Weights are selected from 50,000 randomly generated feasible long-only candidates; this is not a guaranteed global optimum.
 - Walk-forward comparison for each model uses three years of training data (756 trading days), a 63-trading-day forecast, and a 21-day step. For every estimate, the training window ends before the test period. The backtest uses 2,000 simulations per estimate and reports 10th–90th percentile coverage, directional accuracy, median error, and band width. Windows overlap, and the comparison also includes a zero-return forecast.
 - Sensitivity of terminal returns to drift, volatility, and additional costs, as well as portfolio volatility under different correlation assumptions. These tables are approximations, not additional full Monte Carlo runs.
@@ -88,7 +90,7 @@ The fan chart displays up to 1,000 gray sample paths, the 10th, 50th, and 90th p
 
 The cost model includes a one-time commission on purchase and sale, a user estimate of spread and slippage per trade, an annual ongoing fee (TER), a cost proxy for the configured annual rebalancing turnover, and simplified tax on a positive terminal capital gain. Annual turnover is a proxy: the app does not replay actual rebalancing trades on each path. Tax is a flat user-defined approximation, not an individual tax-liability calculation. Spread and slippage are user estimates, and liquidity is not checked against live trading volumes.
 
-Yahoo Finance is the app's data source, not a guaranteed production feed; data availability and quality can change. Five years of data may not capture every market regime. At a 63-day historical stress-test horizon, the observed stress block covers the entire horizon. Walk-forward test windows overlap and are therefore not independent. A catalog of currently active companies does not remove survivorship bias. The heuristic verdict and simulations are not investment advice or guarantees of future returns.
+Yahoo Finance is the app's data source, not a guaranteed production feed; data availability and quality can change. Five years of data may not capture every market regime. At a 63-day historical stress-test horizon, the observed stress block covers the entire horizon. Walk-forward test windows overlap and are therefore not independent. Days on which any selected market is closed are dropped. For a mix of exchanges, a return across such a holiday therefore counts as one trading day, which slightly overstates annualized drift and volatility, by about 2% for EU and US listings together (about 247 shared trading days a year instead of 252). A catalog of currently active companies does not remove survivorship bias. The heuristic verdict and simulations are not investment advice or guarantees of future returns.
 
 ## Tests
 
@@ -104,7 +106,7 @@ Run the tests on Linux or macOS after activating the virtual environment:
 python -m unittest discover -s tests -v
 ```
 
-Helper-function tests use synthetic data or the local catalog and do not download Yahoo Finance data. They include Visa lookup by name/ticker and manual entry as `Visa (V)`.
+Helper-function tests use synthetic data or the local catalog and do not download Yahoo Finance data. `tests/test_app_models.py` tests the simulation models in `app.py` against known answers: unbiased drift, regime-switch stress volatility, weekly correlation for lagged cross-market reactions, geometric annualization, and the stop-loss metric from the purchase price. They include Visa lookup by name/ticker and manual entry as `Visa (V)`.
 
 ## Codex agents
 

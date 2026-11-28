@@ -41,12 +41,13 @@ CORRELATION_SHRINKAGE = 0.05
 MAX_TICKERS = 10
 MAX_PORTFOLIO_CANDIDATES = 50_000
 BOOTSTRAP_BLOCK_DAYS = 20
+CORRELATION_PERIOD_DAYS = 5  # non-overlapping weekly sums for cross-asset correlation
 BACKTEST_HORIZON_DAYS = 63
 BACKTEST_TRAIN_DAYS = 756
 BACKTEST_STEP_DAYS = 21
 BACKTEST_SIMULATIONS = 2_000
 FAN_CHART_PATH_LIMIT = 1_000
-ANALYSIS_SCHEMA_VERSION = 3
+ANALYSIS_SCHEMA_VERSION = 4
 HORIZONS = {
     "3 mesiace": 63,
     "6 mesiacov": 126,
@@ -406,10 +407,23 @@ def _drawdowns(values: np.ndarray) -> np.ndarray:
     return np.min(values / peaks - 1.0, axis=1)
 
 
-def _winsorize_returns(values: np.ndarray) -> np.ndarray:
-    lower = np.quantile(values, 0.01, axis=0)
-    upper = np.quantile(values, 0.99, axis=0)
-    return np.clip(values, lower, upper)
+def synchronous_correlation(
+    log_returns: np.ndarray,
+    period: int = CORRELATION_PERIOD_DAYS,
+) -> np.ndarray:
+    """Correlation of non-overlapping multi-day log-return sums.
+
+    Markets in different time zones close hours apart (Europe ~6 hours before the
+    US), so news that moves both shows up on different days and daily correlations
+    are biased toward zero. Summing returns over a week lets those lagged reactions
+    land in the same observation. With too little history the daily estimate is used.
+    """
+    values = np.asarray(log_returns, dtype=float)
+    if period <= 1 or len(values) < period * 60:
+        return regularized_correlation(pd.DataFrame(values))
+    usable = (len(values) // period) * period
+    aggregated = values[-usable:].reshape(-1, period, values.shape[1]).sum(axis=1)
+    return regularized_correlation(pd.DataFrame(aggregated))
 
 
 def _fit_garch_t(values: np.ndarray, df: float = 8.0) -> dict[str, float | np.ndarray]:
@@ -467,20 +481,27 @@ def _prepare_model(
     risk_free_rate: float,
     drift_shrinkage: float,
 ) -> dict[str, object]:
-    """Estimate robust, shrunk drifts and model-specific volatility parameters."""
+    """Estimate shrunk drifts and model-specific volatility parameters.
+
+    The drift is the plain mean of daily log returns shrunk toward the risk-free
+    rate. Winsorizing was dropped: clipping both tails of a negatively skewed
+    series removes more downside than upside and biases the drift upward, which
+    flattered exactly the crash-prone stocks. Estimation noise is handled by the
+    shrinkage and the parameter-uncertainty draw instead.
+    """
     simple_returns = np.clip(np.asarray(daily_returns, dtype=float), -0.999999, None)
     log_returns = np.log1p(simple_returns)
-    robust_log_returns = _winsorize_returns(log_returns)
-    robust_mean = robust_log_returns.mean(axis=0)
+    historical_mean = log_returns.mean(axis=0)
     shrinkage = float(np.clip(drift_shrinkage, 0.0, 1.0))
     risk_free_daily = math.log1p(max(risk_free_rate, -0.99) / TRADING_DAYS_PER_YEAR)
-    daily_drift = (1.0 - shrinkage) * robust_mean + shrinkage * risk_free_daily
+    daily_drift = (1.0 - shrinkage) * historical_mean + shrinkage * risk_free_daily
     daily_volatility = np.maximum(log_returns.std(axis=0, ddof=1), 1e-6)
-    correlation = regularized_correlation(pd.DataFrame(log_returns))
+    correlation = synchronous_correlation(log_returns)
     prepared: dict[str, object] = {
         "model": model,
         "log_returns": log_returns,
         "daily_drift": daily_drift,
+        "historical_daily_drift": historical_mean,
         "daily_volatility": daily_volatility,
         "drift_se": daily_volatility / math.sqrt(max(1, len(log_returns))),
         "correlation": correlation,
@@ -493,7 +514,7 @@ def _prepare_model(
     if model == "garch_t":
         fits = [_fit_garch_t(log_returns[:, idx]) for idx in range(asset_count)]
         standardized = np.column_stack([fit["standardized_residuals"] for fit in fits])
-        standardized_correlation = regularized_correlation(pd.DataFrame(standardized))
+        standardized_correlation = synchronous_correlation(standardized)
         prepared.update(
             {
                 "garch_fits": fits,
@@ -517,10 +538,11 @@ def _prepare_model(
         state_cholesky: list[np.ndarray] = []
         for state in range(2):
             mask = states == state
+            # Untrimmed returns: the stress regime exists to carry the fat tails.
             if int(mask.sum()) < 40:
-                state_returns = robust_log_returns
+                state_returns = log_returns
             else:
-                state_returns = robust_log_returns[mask]
+                state_returns = log_returns[mask]
             state_mean = state_returns.mean(axis=0)
             state_means[state] = (1.0 - shrinkage) * state_mean + shrinkage * risk_free_daily
             state_volatilities[state] = np.maximum(state_returns.std(axis=0, ddof=1), 1e-6)
@@ -688,6 +710,11 @@ def simulate(
     )
     annual_drift = np.asarray(prepared_model["daily_drift"]) * TRADING_DAYS_PER_YEAR
     annual_volatility = np.asarray(prepared_model["daily_volatility"]) * np.sqrt(TRADING_DAYS_PER_YEAR)
+    # Standard error of the *historical* annual drift (before shrinkage).
+    annual_drift_se = np.asarray(prepared_model["drift_se"]) * TRADING_DAYS_PER_YEAR
+    annual_historical_drift = (
+        np.asarray(prepared_model["historical_daily_drift"]) * TRADING_DAYS_PER_YEAR
+    )
     if not np.all(np.isfinite(annual_volatility)) or np.any(annual_volatility <= 0):
         raise RuntimeError("Aspoň jeden ticker nemá použiteľnú historickú volatilitu.")
 
@@ -704,6 +731,9 @@ def simulate(
 
     terminal_prices = np.empty((n_simulations, n_assets), dtype=np.float32)
     max_drawdowns = np.empty((n_simulations, n_assets), dtype=np.float32)
+    # Lowest net value relative to the purchase price (1.0 = entry); a stop-loss
+    # measured from the purchase price triggers on this, not on peak-to-trough drawdown.
+    entry_min_relative = np.empty((n_simulations, n_assets), dtype=np.float32)
     stress_drawdowns = np.empty((n_simulations, n_assets), dtype=np.float32)
     chart_paths = np.empty((n_simulations, horizon_days + 1), dtype=np.float32)
     portfolio_drawdowns = {
@@ -711,6 +741,14 @@ def simulate(
         for strategy in portfolio_weights
     }
     stress_portfolio_drawdowns = {
+        strategy: np.empty(n_simulations, dtype=np.float32)
+        for strategy in portfolio_weights
+    }
+    portfolio_entry_min = {
+        strategy: np.empty(n_simulations, dtype=np.float32)
+        for strategy in portfolio_weights
+    }
+    stress_portfolio_entry_min = {
         strategy: np.empty(n_simulations, dtype=np.float32)
         for strategy in portfolio_weights
     }
@@ -799,6 +837,7 @@ def simulate(
 
         terminal_prices[first:last] = batch_prices[:, -1, :].astype(np.float32)
         max_drawdowns[first:last] = _drawdowns(net_relative_paths).astype(np.float32)
+        entry_min_relative[first:last] = np.min(net_relative_paths, axis=1).astype(np.float32)
         stress_drawdowns[first:last] = batch_stress_drawdowns.astype(np.float32)
         if historical_stress_drawdowns is not None and historical_stressed_relative is not None:
             historical_stress_terminal_relative[first:last] = (
@@ -817,6 +856,12 @@ def simulate(
             stress_portfolio_drawdowns[strategy][first:last] = _drawdowns(
                 stress_values
             ).astype(np.float32)
+            portfolio_entry_min[strategy][first:last] = np.min(
+                portfolio_values, axis=1
+            ).astype(np.float32)
+            stress_portfolio_entry_min[strategy][first:last] = np.min(
+                stress_values, axis=1
+            ).astype(np.float32)
             if historical_stress_portfolio_drawdowns is not None:
                 historical_stress_portfolio_drawdowns[strategy][first:last] = _drawdowns(
                     historical_stressed_relative @ weights
@@ -827,14 +872,19 @@ def simulate(
         "start_prices": start_prices,
         "annual_drift": annual_drift,
         "annual_volatility": annual_volatility,
+        "annual_drift_se": annual_drift_se,
+        "annual_historical_drift": annual_historical_drift,
         "terminal_prices": terminal_prices,
         "max_drawdowns": max_drawdowns,
+        "entry_min_relative": entry_min_relative,
         "stress_drawdowns": stress_drawdowns,
         "chart_paths": chart_paths,
         "portfolio_tickers": portfolio_tickers,
         "portfolio_weights": portfolio_weights,
         "portfolio_drawdowns": portfolio_drawdowns,
         "stress_portfolio_drawdowns": stress_portfolio_drawdowns,
+        "portfolio_entry_min": portfolio_entry_min,
+        "stress_portfolio_entry_min": stress_portfolio_entry_min,
         "historical_stress_drawdowns": historical_stress_drawdowns,
         "historical_stress_portfolio_drawdowns": historical_stress_portfolio_drawdowns,
         "historical_stress_terminal_relative": historical_stress_terminal_relative,
@@ -981,6 +1031,18 @@ def format_delta_money(value: float, symbol: str) -> str:
     if value > 0:
         return f"+{symbol}{amount:,.2f}"
     return f"{symbol}{amount:,.2f}"
+
+
+def annualize_terminal_return(mean_terminal_return: float, years: float) -> float:
+    """Geometric annual rate equivalent to a mean return over ``years``.
+
+    Dividing a compounded multi-year return by the number of years (the old
+    approach) overstates the annual rate, e.g. +61% over 5 years is ~10%/yr,
+    not 12.2%/yr, and inflated multi-year Sharpe ratios.
+    """
+    if years <= 0:
+        return 0.0
+    return float(max(1.0 + float(mean_terminal_return), 1e-12) ** (1.0 / years) - 1.0)
 
 
 def _tail_metrics(returns: np.ndarray) -> tuple[float, float]:
@@ -1191,8 +1253,12 @@ def make_results(
     tickers = simulation["tickers"]
     start_prices = simulation["start_prices"]
     annual_volatility = simulation["annual_volatility"]
+    annual_drift = simulation["annual_drift"]
+    annual_drift_se = simulation.get("annual_drift_se")
+    annual_historical_drift = simulation.get("annual_historical_drift")
     terminal_prices = simulation["terminal_prices"]
     max_drawdowns = simulation["max_drawdowns"]
+    entry_min_relative = simulation.get("entry_min_relative")
     stress_drawdowns = simulation["stress_drawdowns"]
     stress_shock = simulation["stress_shock"]
     cost_factor = simulation["net_cost_factor"]
@@ -1217,7 +1283,7 @@ def make_results(
         )
         stress_var95, stress_cvar95 = _tail_metrics(stress_returns)
         probability_profit = float(np.mean(simulated_returns > 0))
-        annualized_net_mean = float(np.mean(simulated_returns) / years) if years > 0 else 0.0
+        annualized_net_mean = annualize_terminal_return(float(np.mean(simulated_returns)), years)
         sharpe = (
             (annualized_net_mean - risk_free_rate) / annual_volatility[idx]
             if annual_volatility[idx] > 0
@@ -1228,6 +1294,11 @@ def make_results(
         )
         probability_stress_drawdown_over_limit = float(
             np.mean(stress_drawdowns[:, idx] < -max_drawdown_limit)
+        )
+        probability_entry_loss_over_limit = (
+            float(np.mean(entry_min_relative[:, idx] <= 1.0 - max_drawdown_limit))
+            if entry_min_relative is not None
+            else float("nan")
         )
         label, _ = verdict(
             float(np.median(simulated_returns)),
@@ -1260,6 +1331,16 @@ def make_results(
                 f"P. prekonať {benchmark_ticker} (%)": probability_beat * 100,
                 "Sharpe": float(sharpe),
                 "P. prekročenia poklesu (%)": probability_drawdown_over_limit * 100,
+                "P. poklesu pod nákupnú cenu o limit (%)": probability_entry_loss_over_limit * 100,
+                "Historický drift p. a. (%)": (
+                    float(annual_historical_drift[idx] * 100)
+                    if annual_historical_drift is not None
+                    else float("nan")
+                ),
+                "Použitý drift p. a. (%)": float(annual_drift[idx] * 100),
+                "Štandardná chyba hist. driftu (p. b.)": (
+                    float(annual_drift_se[idx] * 100) if annual_drift_se is not None else float("nan")
+                ),
                 "Stresová p. prekročenia poklesu (%)": probability_stress_drawdown_over_limit * 100,
                 "Stresový medián výnosu (%)": float(np.median(stress_returns) * 100),
                 "Stresový VaR 95 % (%)": stress_var95 * 100,
@@ -1301,10 +1382,19 @@ def make_portfolio_summary(
     var95_loss, cvar95_loss = _tail_metrics(portfolio_returns)
     probability_profit = float(np.mean(portfolio_returns > 0))
     years = horizon_days / TRADING_DAYS_PER_YEAR
-    annualized_mean = float(np.mean(portfolio_returns) / years)
-    annualized_vol = float(np.std(portfolio_returns, ddof=1) / np.sqrt(years))
+    annualized_mean = annualize_terminal_return(float(np.mean(portfolio_returns)), years)
+    # Log returns scale with sqrt(time); simple multi-year returns do not.
+    log_terminal = np.log1p(np.clip(portfolio_returns, -0.999999, None))
+    annualized_vol = float(np.std(log_terminal, ddof=1) / np.sqrt(years))
     sharpe = (annualized_mean - risk_free_rate) / annualized_vol if annualized_vol > 0 else 0.0
     dd_probability = float(np.mean(max_drawdowns < -max_drawdown_limit))
+    entry_key = "stress_portfolio_entry_min" if stress else "portfolio_entry_min"
+    entry_min = simulation.get(entry_key, {}).get(portfolio_kind)
+    entry_loss_probability = (
+        float(np.mean(entry_min <= 1.0 - max_drawdown_limit))
+        if entry_min is not None
+        else float("nan")
+    )
     label, _ = verdict(
         float(np.median(portfolio_returns)),
         probability_profit,
@@ -1340,6 +1430,7 @@ def make_portfolio_summary(
         "probability_beat": probability_beat,
         "sharpe": float(sharpe),
         "drawdown_probability": dd_probability,
+        "entry_loss_probability": entry_loss_probability,
         "verdict": label,
         "median_terminal_value": float(np.median(1.0 + portfolio_returns) * investment),
         "investment": investment,
@@ -2710,6 +2801,26 @@ elif analysis:
                 "Kurz v tabuľke vyjadruje hodnotu jednej jednotky kótovanej meny v mene účtu "
                 "podľa posledného dostupného historického kurzu."
             )
+            st.caption(
+                "„P. poklesu pod nákupnú cenu o limit“ meria, ako často hodnota po nákladoch "
+                "aspoň raz klesne o zvolený limit pod nákupnú cenu, teda kedy by sa spustil "
+                "stop-loss nastavený od nákupu. „P. prekročenia poklesu“ meria pokles od "
+                "priebežného maxima. Štandardná chyba driftu ukazuje, aký neistý je "
+                "historický odhad výnosu: ak je drift menší než približne dve štandardné "
+                "chyby, nie je štatisticky odlíšiteľný od nuly a výnosové metriky treba brať "
+                "s rezervou. Rizikové metriky sú spoľahlivejšie."
+            )
+            noisy = results[
+                results["Historický drift p. a. (%)"].abs()
+                < 2.0 * results["Štandardná chyba hist. driftu (p. b.)"]
+            ]["Ticker"].tolist()
+            if noisy:
+                st.info(
+                    "Drift nie je štatisticky odlíšiteľný od nuly pre: "
+                    + ", ".join(noisy)
+                    + ". Pravdepodobnosť zisku a prekonania benchmarku pri nich "
+                    "odráža najmä historickú náhodu, nie spoľahlivú prognózu."
+                )
 
     with portfolio_tab:
         portfolio_tickers = simulation["portfolio_tickers"]
@@ -2740,6 +2851,9 @@ elif analysis:
                     "Pravdepodobnosť zisku (%)": float(summary["probability_profit"]) * 100,
                     f"P. prekonať {benchmark_ticker} (%)": float(summary["probability_beat"]) * 100,
                     "P. prekročenia poklesu (%)": float(summary["drawdown_probability"]) * 100,
+                    "P. poklesu pod nákupnú cenu o limit (%)": float(
+                        summary["entry_loss_probability"]
+                    ) * 100,
                     "Verdikt": summary["verdict"],
                 }
                 for strategy, summary in portfolio_summaries.items()
@@ -2869,6 +2983,9 @@ elif analysis:
                     "CVaR 95 % (%)": float(summary["cvar95"]) * 100,
                     "Sharpe": float(summary["sharpe"]),
                     "P. prekročenia poklesu (%)": float(summary["drawdown_probability"]) * 100,
+                    "P. poklesu pod nákupnú cenu o limit (%)": float(
+                        summary["entry_loss_probability"]
+                    ) * 100,
                     "Verdikt": summary["verdict"],
                 }
                 for strategy, summary in stress_summaries.items()
